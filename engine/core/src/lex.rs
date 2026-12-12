@@ -54,6 +54,7 @@
 use crate::dialect::Dialect;
 use crate::lexical::{Dollar, Rules};
 use serde::Serialize;
+use std::collections::HashSet;
 
 /// One placeholder occurrence, by byte offsets in the original text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -659,6 +660,8 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
     // a cast's type after a [`Last::Type`].
     let mut parens: Vec<Last> = Vec::new();
     let mut params: Vec<String> = Vec::new();
+    // Distinct-parameter membership, so a repeated name costs one lookup, not a scan of `params`.
+    let mut seen: HashSet<String> = HashSet::new();
     let mut placeholders: Vec<Placeholder> = Vec::new();
     let mut opaque: Vec<(usize, usize)> = Vec::new();
     // The largest position a positional placeholder has named so far; a bare `?` takes the next.
@@ -667,8 +670,8 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
     let mut first_named: Option<(usize, usize)> = None;
     // Where each `?` of a ClickHouse conditional that has not met its `:` ends.
     let mut conditionals: Vec<usize> = Vec::new();
-    let push = |name: String, start: usize, end: usize, params: &mut Vec<String>, placeholders: &mut Vec<Placeholder>| {
-        if !params.contains(&name) {
+    let push = |name: String, start: usize, end: usize, params: &mut Vec<String>, seen: &mut HashSet<String>, placeholders: &mut Vec<Placeholder>| {
+        if seen.insert(name.clone()) {
             params.push(name.clone());
         }
         placeholders.push(Placeholder { name, start, end });
@@ -853,7 +856,7 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                         let cast = b.get(end) == Some(&b':') && b.get(end + 1) == Some(&b':') && b.get(end + 2).is_some_and(|&c| is_name_start(c));
                         if cast && (i == 0 || b[i - 1] != b'.') {
                             one_prefix(sql, &mut first_named, i, end)?;
-                            push(sql[i + 1..end].to_string(), i, end, &mut params, &mut placeholders);
+                            push(sql[i + 1..end].to_string(), i, end, &mut params, &mut seen, &mut placeholders);
                             i = end;
                             last = Last::Operand;
                         } else {
@@ -864,7 +867,7 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                     Some(&n) if is_name_start(n) && (!prev_is_name_char(b, i) || structured || grammar == Some(Colon::Opens)) => {
                         let end = placeholder_end(sql, i, &rules)?;
                         one_prefix(sql, &mut first_named, i, end)?;
-                        push(sql[i + 1..end].to_string(), i, end, &mut params, &mut placeholders);
+                        push(sql[i + 1..end].to_string(), i, end, &mut params, &mut seen, &mut placeholders);
                         i = end;
                         last = Last::Operand;
                     }
@@ -887,7 +890,7 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                 match close {
                     Some(close) if !sql[colon + 1..close].trim().is_empty() => {
                         one_prefix(sql, &mut first_named, i, close + 1)?;
-                        push(sql[name_start..name_stop].to_string(), i, close + 1, &mut params, &mut placeholders);
+                        push(sql[name_start..name_stop].to_string(), i, close + 1, &mut params, &mut seen, &mut placeholders);
                         i = close + 1;
                         last = Last::Operand;
                     }
@@ -924,14 +927,14 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                     }
                     Some(&n) if n.is_ascii_digit() && dialect == Dialect::Postgres => {
                         let end = digits_end(b, i + 1);
-                        push(position(&sql[i + 1..end], &mut largest), i, end, &mut params, &mut placeholders);
+                        push(position(&sql[i + 1..end], &mut largest), i, end, &mut params, &mut seen, &mut placeholders);
                         i = end;
                         last = Last::Operand;
                     }
                     Some(&n) if is_name_start(n) && sqlite_named => {
                         let end = placeholder_end(sql, i, &rules)?;
                         one_prefix(sql, &mut first_named, i, end)?;
-                        push(sql[i + 1..end].to_string(), i, end, &mut params, &mut placeholders);
+                        push(sql[i + 1..end].to_string(), i, end, &mut params, &mut seen, &mut placeholders);
                         i = end;
                         last = Last::Operand;
                     }
@@ -961,14 +964,14 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                         continue;
                     }
                     one_prefix(sql, &mut first_named, i, end)?;
-                    push(sql[i + 1..end].to_string(), i, end, &mut params, &mut placeholders);
+                    push(sql[i + 1..end].to_string(), i, end, &mut params, &mut seen, &mut placeholders);
                     i = end;
                     last = Last::Operand;
                 }
                 Some(&n) if is_name_start(n) && !prev_is_name_char(b, i) && sqlite_named => {
                     let end = placeholder_end(sql, i, &rules)?;
                     one_prefix(sql, &mut first_named, i, end)?;
-                    push(sql[i + 1..end].to_string(), i, end, &mut params, &mut placeholders);
+                    push(sql[i + 1..end].to_string(), i, end, &mut params, &mut seen, &mut placeholders);
                     i = end;
                     last = Last::Operand;
                 }
@@ -998,11 +1001,11 @@ fn lex_text(sql: &str, dialect: Dialect, named: Named, text: MysqlText) -> Resul
                 if b.get(i + 1).is_some_and(u8::is_ascii_digit) {
                     // SQLite's `?NNN` names position NNN, as `$NNN` does, so it takes that name.
                     let end = digits_end(b, i + 1);
-                    push(position(&sql[i + 1..end], &mut largest), i, end, &mut params, &mut placeholders);
+                    push(position(&sql[i + 1..end], &mut largest), i, end, &mut params, &mut seen, &mut placeholders);
                     i = end;
                 } else {
                     largest = largest.saturating_add(1);
-                    push(largest.to_string(), i, i + 1, &mut params, &mut placeholders);
+                    push(largest.to_string(), i, i + 1, &mut params, &mut seen, &mut placeholders);
                     i += 1;
                 }
                 last = Last::Operand;
@@ -1354,6 +1357,30 @@ mod tests {
         assert_eq!(names("select ?, ?", Dialect::Mysql), ["1", "2"]);
         assert_eq!(lex("select :a, $1", Dialect::Postgres).unwrap().style, Style::Mixed);
         assert_eq!(lex("select 1", Dialect::Postgres).unwrap().style, Style::None);
+    }
+
+    #[test]
+    fn many_placeholders_keep_first_occurrence_order() {
+        // A bare `?` is one past the largest so far, so n of them are `1..n` in order. The lexer
+        // once scanned `params` for each occurrence, going quadratic past a few thousand.
+        let n = 2_000;
+        let sql = format!("select id from users where id in ({})", vec!["?"; n].join(", "));
+        let names = names(&sql, Dialect::Sqlite);
+        assert_eq!(names.len(), n);
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(name, &(i + 1).to_string());
+        }
+    }
+
+    #[test]
+    #[ignore = "stress: minutes on the quadratic lexer this guards against; run with --ignored"]
+    fn lexes_huge_placeholder_lists() {
+        let n = 100_000;
+        let sql = format!("select id from users where id in ({})", vec!["?"; n].join(", "));
+        let names = names(&sql, Dialect::Sqlite);
+        assert_eq!(names.len(), n);
+        assert_eq!(names[0], "1");
+        assert_eq!(names[n - 1], n.to_string());
     }
 
     #[test]

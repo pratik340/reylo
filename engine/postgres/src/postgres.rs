@@ -18,7 +18,7 @@ use crate::infer::{self, Coercion, Trust};
 use crate::jsonshape;
 use crate::levels::Columns;
 use crate::lex::{self, Lexed, Rewritten, Target};
-use crate::pgtypes::{not_null_rows, TypeRegistry, RELATION_TYPES_QUERY, TYPE_QUERY};
+use crate::pgtypes::{domain_not_null, not_null_rows, TypeRegistry, RELATION_TYPES_QUERY, TYPE_QUERY};
 use crate::returning::{self, Rows};
 use crate::types::{Cardinality, CheckFacts, DescribedColumn, DescribedStatement, Kind as TyKind, NonFinite, StatementKind, Type};
 use syntax::postgres::protobuf::node::Node as NodeEnum;
@@ -70,11 +70,14 @@ macro_rules! pairs {
     };
 }
 
-/// `$1` is a relation's oid: its columns with a NOT NULL a read may trust.
+/// `$1` is a relation's oid: its columns with a NOT NULL a read may trust (a domain's included,
+/// through `not_null_rows`'s walk of the domain chain).
 pub const ATTNOTNULL_QUERY: &str = concat!(
     "SELECT a.attrelid::pg_catalog.int8, a.attnum::pg_catalog.int4 FROM pg_catalog.pg_attribute a JOIN ",
     pairs!(),
-    " ON a.attrelid OPERATOR(pg_catalog.=) u.rel AND a.attnum OPERATOR(pg_catalog.=) u.att WHERE a.attnotnull AND ",
+    " ON a.attrelid OPERATOR(pg_catalog.=) u.rel AND a.attnum OPERATOR(pg_catalog.=) u.att WHERE (a.attnotnull OR ",
+    domain_not_null!("a.atttypid"),
+    ") AND ",
     not_null_rows!("a.attrelid", "a.attname")
 );
 
@@ -168,9 +171,7 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
       UNION SELECT t.root, i.inhrelid, t.routed AND p.relkind OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\" FROM tree t \
         JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) t.rel JOIN pg_catalog.pg_class p ON p.oid OPERATOR(pg_catalog.=) t.rel), \
     generated(root, name, not_null, checks, domains, expression, routed) AS MATERIALIZED (SELECT DISTINCT t.root, d.attname::pg_catalog.text, \
-        d.attnotnull OR EXISTS (WITH RECURSIVE types(oid) AS (SELECT d.atttypid \
-          UNION SELECT b.typbasetype FROM types y JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) y.oid AND b.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\") \
-          SELECT 1 FROM types y JOIN pg_catalog.pg_type o ON o.oid OPERATOR(pg_catalog.=) y.oid WHERE o.typnotnull), \
+        d.attnotnull OR ", domain_not_null!("d.atttypid"), ", \
         ARRAY(SELECT pg_catalog.pg_get_expr(k.conbin, k.conrelid, true) FROM pg_catalog.pg_constraint k \
           WHERE k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND k.conrelid OPERATOR(pg_catalog.=) d.attrelid AND d.attnum OPERATOR(pg_catalog.=) ANY (k.conkey) ",
     $enforced,
@@ -270,14 +271,16 @@ pub const REQUIRED_COLUMNS_QUERY: &str = concat!(
 /// tables' constraints of today say nothing of: it is a stored relation, its columns nullable and
 /// its keys its own unique indexes. The fourth column is the `NOT NULL` a write meets, which checks every new row
 /// whether or not the constraint is valid; the seventh is the one a read may trust (see
-/// `not_null_rows`); the eighth, whether the column holds what is written to it, which a
+/// `not_null_rows`, which follows the column's type down its domain chain too); the eighth, whether the column holds what is written to it, which a
 /// generated column does not; the ninth, the relation's name as `$1` gives it; the tenth and the
 /// eleventh, the column's type and its type modifier (`numeric(10,2)`'s), which a parameter
 /// written whole to it takes.
 pub const RELATION_COLUMNS_QUERY: &str = concat!(
     "SELECT c.oid::pg_catalog.int8, c.relname::pg_catalog.text, a.attnum::pg_catalog.int4, a.attnotnull, \
     CASE WHEN c.relkind OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" AND a.attnum OPERATOR(pg_catalog.=) 1 THEN pg_catalog.pg_get_viewdef(c.oid) END, \
-    a.attname::pg_catalog.text, a.attnotnull AND ",
+    a.attname::pg_catalog.text, (a.attnotnull OR ",
+    domain_not_null!("a.atttypid"),
+    ") AND ",
     not_null_rows!("c.oid", "a.attname"),
     ", a.attgenerated OPERATOR(pg_catalog.=) ''::pg_catalog.\"char\", x.name, a.atttypid::pg_catalog.int8, a.atttypmod FROM (SELECT DISTINCT n.name FROM ",
     cardinality::names!("$1::pg_catalog.text[]", "$2::pg_catalog.int4", "n"),

@@ -14,3 +14,8 @@ create function mytext_lt(mytext, mytext) returns bool language sql immutable as
 create operator < (leftarg = mytext, rightarg = mytext, function = mytext_lt);
 create table t (id int primary key, d mytext not null, n mytext, i myint not null, plain text not null);
 create table posts (id int primary key, author_id int, title text not null);
+create domain mytext_not_null as mytext not null;
+create domain mytext_outer as mytext_not_null;
+create domain mytext_nullable as text;
+create table doms (id int primary key, d mytext_not_null, o mytext_outer, n mytext_nullable);
+create table doms_child (c mytext) inherits (doms);

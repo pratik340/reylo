@@ -727,6 +727,7 @@ Postgres writes a range of integers or dates as `[)`, whatever the query wrote, 
 Each column can be null unless Reylo can tell it [never is](/docs/inference#left-joins). On Postgres:
 
 - **Inherited tables.** A `NOT NULL` constraint holds in every table that inherits from its table.
+- **Domains.** A column of a domain declared `not null` is never null, through any chain of domains over it.
 - **Whole rows.** Postgres types a subquery's whole row only as `record`. Reylo types it field by field.
 - **SQL functions.** A function in `language sql` is read as the query it is, so its body decides which columns are null. Mark it `stable` if it only reads: Postgres then plans its body into your query.
 - **Adding two paths** can return null. Postgres returns `null` for `path + path` when either path is closed.

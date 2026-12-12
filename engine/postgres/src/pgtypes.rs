@@ -158,6 +158,20 @@ pub struct TypeRegistry {
     pub facts: HashMap<(u32, i32), crate::types::CheckFacts>,
 }
 
+/// Whether the type `$typ` is a domain whose chain, wherever it bottoms out, declares `NOT NULL`:
+/// the server refuses a NULL of that type, so a column of it never holds one, on the relation
+/// itself or on any heir (a type's constraint is no per-table row to inherit or lose).
+macro_rules! domain_not_null {
+    ($typ:literal) => {
+        concat!(
+            "EXISTS (WITH RECURSIVE types(oid) AS (SELECT ", $typ,
+            " UNION SELECT b.typbasetype FROM types y JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) y.oid AND b.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\") \
+            SELECT 1 FROM types y JOIN pg_catalog.pg_type o ON o.oid OPERATOR(pg_catalog.=) y.oid WHERE o.typnotnull)"
+        )
+    };
+}
+pub(crate) use domain_not_null;
+
 /// Whether every row a scan of relation `$rel` reads has a value in the column named `$col`, as
 /// the planner reads it: the column's `NOT NULL` is valid, and so is the same column's in every
 /// inheritance descendant. `pg_attribute.attnotnull` alone says neither. PostgreSQL 18 sets it for
@@ -167,13 +181,16 @@ pub struct TypeRegistry {
 /// and RowDescription reports as the parent's. Before 18 no not-null row is in `pg_constraint`, so
 /// the validity test passes there by itself. A partitioned table's partitions hold its `NOT NULL`,
 /// except a foreign one: the server enforces no constraint on a foreign table's rows, so neither
-/// a foreign table nor a relation a scan of which reads one holds it.
+/// a foreign table nor a relation a scan of which reads one holds it. A column of a domain type
+/// holds its domain's `NOT NULL` too, wherever on the domain's chain it sits: the server refuses
+/// a NULL there as it refuses one to a column flagged itself.
 macro_rules! not_null_rows {
     ($rel:literal, $col:literal) => {
         concat!(
             "NOT EXISTS (WITH RECURSIVE tree(rel) AS (SELECT ", $rel, " UNION SELECT i.inhrelid FROM tree t JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) t.rel) \
     SELECT 1 FROM tree t JOIN pg_catalog.pg_attribute d ON d.attrelid OPERATOR(pg_catalog.=) t.rel AND d.attname OPERATOR(pg_catalog.=) ", $col, " AND NOT d.attisdropped \
-    WHERE NOT d.attnotnull OR EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid OPERATOR(pg_catalog.=) d.attrelid \
+    WHERE (NOT d.attnotnull AND NOT ", domain_not_null!("d.atttypid"), ") \
+      OR EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid OPERATOR(pg_catalog.=) d.attrelid \
       AND k.contype OPERATOR(pg_catalog.=) 'n'::pg_catalog.\"char\" AND k.conkey[1] OPERATOR(pg_catalog.=) d.attnum AND NOT k.convalidated) \
       OR EXISTS (SELECT 1 FROM pg_catalog.pg_class f WHERE f.oid OPERATOR(pg_catalog.=) t.rel AND f.relkind OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\"))"
         )
